@@ -1,0 +1,126 @@
+name: Release CineAlist Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run unit tests
+        run: go test -v ./...
+
+      - name: Cross-compile 5 platform binaries
+        run: |
+          set -euo pipefail
+          mkdir -p bin dist
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/cinealist-core.exe ./cmd/cinealist-core
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/cinealist-core-linux-amd64 ./cmd/cinealist-core
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/cinealist-core-linux-arm64 ./cmd/cinealist-core
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/cinealist-core-darwin-arm64 ./cmd/cinealist-core
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/cinealist-core-darwin-amd64 ./cmd/cinealist-core
+          chmod +x bin/cinealist-core-linux-* bin/cinealist-core-darwin-*
+          ls -lh bin/
+
+      - name: Package universal & per-platform plugin zips
+        id: pkg
+        run: |
+          set -euo pipefail
+          zip -9 -r dist/cinealist-universal.zip manifest.json bin/
+
+          pack_one() {
+            local name="$1"
+            local binfile="$2"
+            local stage="/tmp/stage_${name}"
+            rm -rf "$stage"
+            mkdir -p "$stage/bin"
+            cp manifest.json "$stage/"
+            cp "bin/${binfile}" "$stage/bin/${binfile}"
+            if [[ "$binfile" != *.exe ]]; then chmod +x "$stage/bin/${binfile}"; fi
+            (cd "$stage" && zip -9 -r "${GITHUB_WORKSPACE}/dist/cinealist-${name}.zip" manifest.json bin/)
+            rm -rf "$stage"
+          }
+          pack_one "windows-amd64" "cinealist-core.exe"
+          pack_one "linux-amd64"   "cinealist-core-linux-amd64"
+          pack_one "linux-arm64"   "cinealist-core-linux-arm64"
+          pack_one "darwin-arm64"  "cinealist-core-darwin-arm64"
+          pack_one "darwin-amd64"  "cinealist-core-darwin-amd64"
+
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          UNIVERSAL_SHA=$(sha256sum dist/cinealist-universal.zip | awk '{print $1}')
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "universal_sha=${UNIVERSAL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<'EOF'
+          ## CineAlist Plugin Release
+
+          ### One-Click Install in CineVec (Recommended)
+          1. Open CineVec → **Settings → Plugin Center & Marketplace**.
+          2. Add Registry URL: `https://raw.githubusercontent.com/Chillwinner/CineAlist/main/registry.json`
+          3. Click **Install** on **CineAlist** — works automatically on Windows, Linux/Docker (`amd64`/`arm64`), and macOS (`arm64`/`amd64`).
+
+          ### Manual Offline `.zip` Install
+          Download either `cinealist-universal.zip` (all 5 platforms) or your OS-specific `.zip` below and upload via **Settings → Plugin Center → Install Local `.zip`**.
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt \
+              --title "CineAlist ${TAG}" \
+              --notes "$NOTES"
+          fi
+
+      - name: Sync registry.json SHA-256 on main
+        env:
+          UNIVERSAL_SHA: ${{ steps.pkg.outputs.universal_sha }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 -c 'import json, os; d = json.load(open("registry.json", encoding="utf-8")); url = "https://github.com/" + os.environ["REPO"] + "/releases/latest/download/cinealist-universal.zip"; [p.update({"version": os.environ["VERSION"], "download_url": url, "sha256": os.environ["UNIVERSAL_SHA"]}) for p in d.get("plugins", []) if p.get("id") == "cinealist"]; f = open("registry.json", "w", encoding="utf-8"); json.dump(d, f, ensure_ascii=False, indent=2); f.write("\n"); f.close()'
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet registry.json; then
+            git add registry.json
+            git commit -m "chore(release): update registry.json for v${VERSION} [skip ci]"
+            git push origin main
+          fi

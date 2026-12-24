@@ -1,0 +1,71 @@
+{
+  "id": "cinealist",
+  "name": "CineAlist",
+  "version": "1.0.0",
+  "description": "OpenList & Alist V3 cloud-drive media browser, importer, and live playback resolver for CineVec — zero third-party Go dependencies.",
+  "runtime": "binary",
+  "capabilities": ["ingest", "resolver"],
+  "nav_entry": {
+    "label": "CineAlist",
+    "icon": "cloud"
+  },
+  "workspace": "clouddrive",
+  "entry": {
+    "windows_amd64": "bin/cinealist-core.exe",
+    "linux_amd64": "bin/cinealist-core-linux-amd64",
+    "linux_arm64": "bin/cinealist-core-linux-arm64",
+    "darwin_arm64": "bin/cinealist-core-darwin-arm64",
+    "darwin_amd64": "bin/cinealist-core-darwin-amd64"
+  },
+  "config_schema": [
+    {
+      "key": "prefer_proxy",
+      "label": "Prefer Alist/OpenList Proxy URL (/p/)",
+      "type": "boolean",
+      "default": true,
+      "help": "Uses the server's /p/ proxy stream URL when available for smoother compatibility and CORS behavior.",
+      "group": "advanced"
+    },
+    {
+      "key": "concurrency",
+      "label": "Import Concurrency (1-3)",
+      "type": "number",
+      "default": 1,
+      "help": "1-3",
+      "group": "advanced"
+    },
+    {
+      "key": "fast_thumb_only",
+      "label": "Fast Thumbnail-Only Import",
+      "type": "boolean",
+      "default": false,
+      "help": "When not storing originals, import server thumbnails first to avoid downloading large cloud files during indexing.",
+      "group": "advanced"
+    },
+    {
+      "key": "default_tags",
+      "label": "Default Tags (comma-separated)",
+      "type": "string",
+      "placeholder": "clouddrive, alist",
+      "group": "advanced"
+    },
+    {
+      "key": "default_private",
+      "label": "Import into Protected Space by Default",
+      "type": "boolean",
+      "default": false,
+      "help": "Visible only when Protected Space is unlocked; automatically marks imported media as protected.",
+      "group": "advanced"
+    }
+  ],
+  "actions": [
+    { "id": "status", "label": "Check Connection Status", "async": false },
+    { "id": "connect", "label": "Connect OpenList / Alist", "async": false },
+    { "id": "disconnect", "label": "Disconnect Server", "async": false },
+    { "id": "pin_favorite", "label": "Pin or Unpin Favorite Directory", "async": false },
+    { "id": "list_dir", "label": "List Remote Directory", "async": false },
+    { "id": "fetch_thumbs", "label": "Fetch Resized Thumbnails", "async": false },
+    { "id": "import_media", "label": "Import Media into CineVec", "async": true },
+    { "id": "resolve", "label": "Resolve Live Playback URL", "async": false }
+  ]
+}

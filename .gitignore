@@ -1,0 +1,10 @@
+bin/
+dist/
+.data/
+demo-output/
+*.exe
+*.db
+*.db-*
+*.log
+.env
+.env.*

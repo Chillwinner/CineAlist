@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "cinealist",
+      "name": "CineAlist",
+      "version": "1.0.0",
+      "description": "OpenList & Alist V3 cloud-drive media browser, importer, and live playback resolver plugin for CineVec.",
+      "runtime": "binary",
+      "capabilities": [
+        "ingest",
+        "resolver"
+      ],
+      "download_url": "https://github.com/Chillwinner/CineAlist/releases/latest/download/cinealist-universal.zip",
+      "sha256": ""
+    }
+  ]
+}
