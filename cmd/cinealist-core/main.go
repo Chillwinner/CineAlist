@@ -119,6 +119,8 @@ func main() {
 		handleImportMedia(cfg, payload)
 	case "resolve":
 		handleResolve(cfg, payload)
+	case "verify_sources":
+		handleVerifySources(cfg, payload)
 	default:
 		protocol.EmitError("unknown action: " + action)
 		os.Exit(1)
@@ -686,6 +688,10 @@ func handleResolve(cfg protocol.Config, payload map[string]any) {
 
 	info, err := cl.GetFile(ctx, remotePath, cfg.PreferProxy)
 	if err != nil {
+		if alist.IsNotFound(err) && cl.ProbeMount(ctx, remotePath) == nil {
+			protocol.EmitStructuredError("not_found", true, err.Error())
+			os.Exit(1)
+		}
 		protocol.EmitError(err.Error())
 		os.Exit(1)
 	}
@@ -698,6 +704,38 @@ func handleResolve(cfg protocol.Config, payload map[string]any) {
 		"external_url": alist.BuildWebPageURL(st.BaseURL, remotePath),
 		"ttl":          300,
 	})
+}
+
+func handleVerifySources(cfg protocol.Config, payload map[string]any) {
+	st, err := alist.LoadState(cfg.DataDir)
+	if err != nil || st.BaseURL == "" {
+		protocol.EmitStructuredError("auth_error", false, "尚未连接 OpenList/Alist 服务器")
+		os.Exit(1)
+	}
+	rawItems, _ := payload["items"].([]any)
+	items := make([]alist.VerifyItemInput, 0, len(rawItems))
+	for _, el := range rawItems {
+		m, ok := el.(map[string]any)
+		if !ok {
+			continue
+		}
+		aid := strField(m, "asset_id")
+		loc := strField(m, "locator")
+		if aid == "" || loc == "" {
+			continue
+		}
+		items = append(items, alist.VerifyItemInput{
+			AssetID: aid,
+			RefID:   strField(m, "ref_id"),
+			Locator: loc,
+			Name:    strField(m, "name"),
+		})
+	}
+	cl := alist.NewClient(cfg.DataDir, st)
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+	res := cl.VerifySources(ctx, items)
+	protocol.EmitResult(res)
 }
 
 type pipelineStageSnapshot struct {

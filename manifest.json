@@ -66,6 +66,7 @@
     { "id": "list_dir", "label": "List Remote Directory", "async": false },
     { "id": "fetch_thumbs", "label": "Fetch Resized Thumbnails", "async": false },
     { "id": "import_media", "label": "Import Media into CineVec", "async": true },
-    { "id": "resolve", "label": "Resolve Live Playback URL", "async": false }
+    { "id": "resolve", "label": "Resolve Live Playback URL", "async": false },
+    { "id": "verify_sources", "label": "Verify Remote Sources", "async": false }
   ]
 }

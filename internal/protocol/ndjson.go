@@ -119,3 +119,12 @@ func EmitResult(data any) {
 func EmitError(msg string) {
 	Emit(map[string]any{"type": "error", "message": msg})
 }
+
+func EmitStructuredError(code string, permanent bool, msg string) {
+	Emit(map[string]any{
+		"type":      "error",
+		"code":      code,
+		"permanent": permanent,
+		"message":   msg,
+	})
+}

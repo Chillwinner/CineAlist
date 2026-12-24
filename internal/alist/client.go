@@ -75,6 +75,11 @@ func IsCircuitBreak(err error) bool {
 	return ae.RateLimit || ae.StatusCode == http.StatusForbidden || ae.StatusCode == http.StatusTooManyRequests
 }
 
+func IsNotFound(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.StatusCode == http.StatusNotFound
+}
+
 type FavoriteDir struct {
 	Path    string `json:"path"`
 	Name    string `json:"name"`
@@ -460,8 +465,26 @@ type apiEnvelope struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+func isExactObjectNotFound(msgLower string) bool {
+	if !(strings.Contains(msgLower, "object not found") || strings.Contains(msgLower, "file not found") || strings.Contains(msgLower, "path not found")) {
+		return false
+	}
+	for _, bad := range []string{"storage not found", "failed get storage", "cookie", "token", "driver", "limit", "unauthorized", "forbidden"} {
+		if strings.Contains(msgLower, bad) {
+			return false
+		}
+	}
+	return true
+}
+
 func translateHTTPError(status int, apiMsg string) error {
 	msgLower := strings.ToLower(apiMsg)
+	if isExactObjectNotFound(msgLower) {
+		return &APIError{
+			StatusCode: http.StatusNotFound,
+			Message:    "找不到该文件夹或文件，请检查路径是否已被移动或删除",
+		}
+	}
 	switch {
 	case status == http.StatusUnauthorized || strings.Contains(msgLower, "password") || strings.Contains(msgLower, "token") || strings.Contains(msgLower, "unauthorized") || strings.Contains(msgLower, "need login"):
 		return &APIError{
@@ -1233,4 +1256,224 @@ func (c *Client) DownloadBytes(ctx context.Context, fileURL string, maxBytes int
 		return nil, fmt.Errorf("缩略图超过大小限制")
 	}
 	return data, nil
+}
+
+type VerifyItemInput struct {
+	AssetID string `json:"asset_id"`
+	RefID   string `json:"ref_id"`
+	Locator string `json:"locator"`
+	Name    string `json:"name"`
+}
+
+type VerifyMissingItem struct {
+	AssetID string `json:"asset_id"`
+	RefID   string `json:"ref_id"`
+	Reason  string `json:"reason"`
+}
+
+type VerifyUncertainItem struct {
+	AssetID string `json:"asset_id"`
+	Name    string `json:"name"`
+	Code    string `json:"code"`
+	Reason  string `json:"reason"`
+}
+
+type VerifyResult struct {
+	Checked     int                   `json:"checked"`
+	Alive       []string              `json:"alive"`
+	Missing     []VerifyMissingItem   `json:"missing"`
+	Uncertain   []VerifyUncertainItem `json:"uncertain"`
+	Aborted     bool                  `json:"aborted"`
+	AbortReason string                `json:"abort_reason,omitempty"`
+}
+
+func mountRootOf(remotePath string) string {
+	norm := strings.TrimPrefix(NormalizeRemotePath(remotePath), "/")
+	if norm == "" {
+		return "/"
+	}
+	parts := strings.SplitN(norm, "/", 2)
+	return "/" + parts[0]
+}
+
+// ProbeMount checks whether the top-level mount (e.g. /夸克网盘) is healthy and reachable.
+func (c *Client) ProbeMount(ctx context.Context, remotePath string) error {
+	root := mountRootOf(remotePath)
+	_, err := c.callAuthed(ctx, "/api/fs/list", map[string]any{
+		"path":     root,
+		"page":     1,
+		"per_page": 1,
+		"refresh":  false,
+	})
+	return err
+}
+
+func classifyUncertainCode(err error) string {
+	if IsNeedAuth(err) {
+		return "auth_error"
+	}
+	if IsCircuitBreak(err) {
+		return "rate_limited"
+	}
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "storage") {
+		return "mount_error"
+	}
+	return "unreachable"
+}
+
+// VerifySources checks remote files grouped by parent folder (1 list call per folder) with mount-root health verification.
+func (c *Client) VerifySources(ctx context.Context, items []VerifyItemInput) VerifyResult {
+	res := VerifyResult{
+		Alive:     []string{},
+		Missing:   []VerifyMissingItem{},
+		Uncertain: []VerifyUncertainItem{},
+	}
+	c.stateMu.Lock()
+	baseURL := c.State.BaseURL
+	c.stateMu.Unlock()
+	if baseURL == "" {
+		res.Aborted = true
+		res.AbortReason = "尚未连接 OpenList/Alist 服务器"
+		for _, it := range items {
+			res.Uncertain = append(res.Uncertain, VerifyUncertainItem{
+				AssetID: it.AssetID, Name: it.Name, Code: "auth_error", Reason: res.AbortReason,
+			})
+		}
+		return res
+	}
+
+	type resolvedEntry struct {
+		item       VerifyItemInput
+		remotePath string
+		parentDir  string
+		baseName   string
+	}
+	byDir := make(map[string][]resolvedEntry)
+	var dirOrder []string
+
+	for _, it := range items {
+		rp, ok := ExtractRemotePathFromURL(baseURL, it.Locator)
+		if !ok {
+			res.Uncertain = append(res.Uncertain, VerifyUncertainItem{
+				AssetID: it.AssetID,
+				Name:    it.Name,
+				Code:    "mismatch",
+				Reason:  "资源地址与当前已连接的 OpenList/Alist 服务器不一致",
+			})
+			continue
+		}
+		parent := NormalizeRemotePath(path.Dir(rp))
+		if _, exists := byDir[parent]; !exists {
+			dirOrder = append(dirOrder, parent)
+		}
+		byDir[parent] = append(byDir[parent], resolvedEntry{
+			item:       it,
+			remotePath: rp,
+			parentDir:  parent,
+			baseName:   path.Base(rp),
+		})
+	}
+
+	mountOK := make(map[string]error)
+	checkMount := func(rp string) error {
+		root := mountRootOf(rp)
+		if err, seen := mountOK[root]; seen {
+			return err
+		}
+		err := c.ProbeMount(ctx, rp)
+		mountOK[root] = err
+		return err
+	}
+
+	for idx, dir := range dirOrder {
+		entries := byDir[dir]
+		if idx > 0 {
+			select {
+			case <-ctx.Done():
+				res.Aborted = true
+				res.AbortReason = "检测超时或已取消"
+				for _, remDir := range dirOrder[idx:] {
+					for _, e := range byDir[remDir] {
+						res.Uncertain = append(res.Uncertain, VerifyUncertainItem{
+							AssetID: e.item.AssetID, Name: e.item.Name, Code: "timeout", Reason: res.AbortReason,
+						})
+					}
+				}
+				return res
+			case <-time.After(350 * time.Millisecond):
+			}
+		}
+
+		// List directory (page 1..N up to 5 pages) to collect all filenames in this folder.
+		nameSet := make(map[string]bool)
+		var listErr error
+		for page := 1; page <= 5; page++ {
+			lr, err := c.ListDir(ctx, dir, page, 200)
+			if err != nil {
+				listErr = err
+				break
+			}
+			for _, f := range lr.Files {
+				nameSet[f.Name] = true
+			}
+			if !lr.HasMore {
+				break
+			}
+		}
+
+		if listErr != nil {
+			if IsNotFound(listErr) {
+				// Confirm mount root is healthy before marking missing!
+				if mErr := checkMount(dir); mErr == nil {
+					for _, e := range entries {
+						res.Checked++
+						res.Missing = append(res.Missing, VerifyMissingItem{
+							AssetID: e.item.AssetID,
+							RefID:   e.item.RefID,
+							Reason:  "网盘所在目录已删除或移动",
+						})
+					}
+					continue
+				} else {
+					listErr = mErr
+				}
+			}
+			// Transient / auth / rate-limit / mount error: mark uncertain and abort safely!
+			code := classifyUncertainCode(listErr)
+			res.Aborted = true
+			res.AbortReason = listErr.Error()
+			for _, remDir := range dirOrder[idx:] {
+				for _, e := range byDir[remDir] {
+					res.Uncertain = append(res.Uncertain, VerifyUncertainItem{
+						AssetID: e.item.AssetID, Name: e.item.Name, Code: code, Reason: listErr.Error(),
+					})
+				}
+			}
+			return res
+		}
+
+		for _, e := range entries {
+			res.Checked++
+			if nameSet[e.baseName] {
+				res.Alive = append(res.Alive, e.item.AssetID)
+				continue
+			}
+			// File not in folder listing -> double-check mount root health before marking missing.
+			if mErr := checkMount(e.remotePath); mErr != nil {
+				code := classifyUncertainCode(mErr)
+				res.Aborted = true
+				res.AbortReason = mErr.Error()
+				res.Uncertain = append(res.Uncertain, VerifyUncertainItem{
+					AssetID: e.item.AssetID, Name: e.item.Name, Code: code, Reason: mErr.Error(),
+				})
+				return res
+			}
+			res.Missing = append(res.Missing, VerifyMissingItem{
+				AssetID: e.item.AssetID,
+				RefID:   e.item.RefID,
+				Reason:  "网盘文件已删除或重命名",
+			})
+		}
+	}
+	return res
 }
